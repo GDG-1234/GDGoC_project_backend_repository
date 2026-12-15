@@ -17,6 +17,10 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "상록원1층식당(솥앤누들)": ("1층", "솥앤누들", "솥밥", "누들"),
 }
 ALL_CLOSED_NOTE = "이 날은 모든 식당이 휴무이거나 아직 식단이 올라오지 않았습니다."
+SELECTED_CLOSED_NOTE = (
+    "선택한 식당({closed})은 이 날 휴무이거나 아직 식단이 올라오지 않았습니다. "
+    "이 날 영업하는 식당: {open}"
+)
 
 
 def today_kst() -> dt.date:
@@ -60,16 +64,32 @@ async def get_menu(args: GetMenuInput, today: dt.date) -> ToolOk | ToolNeedClari
             )
         cafeterias = [c for c in cafeterias if c.name == matched[0]]
 
-    llm = _llm(day, today, loaded.stale, cafeterias)
+    llm = _llm(day, today, loaded.stale, cafeterias, loaded.value.cafeterias)
     return ToolOk(llm=llm, ui={**llm, "url": source.day_url(day)})
 
 
-def _llm(day: dt.date, today: dt.date, stale: bool, cafeterias: list[Cafeteria]) -> dict[str, Any]:
-    all_closed = all(c.closed for c in cafeterias)
+def closed_note(shown: list[Cafeteria], all_cafeterias: list[Cafeteria]) -> str | None:
+    """휴무 안내 문구. 식당을 골랐을 때 그 식당만 쉬면 '모두 휴무'라고 하지 않는다."""
+    if all(c.closed for c in all_cafeterias):
+        return ALL_CLOSED_NOTE
+    closed = [c.name for c in shown if c.closed]
+    if not closed:
+        return None
+    open_names = ", ".join(c.name for c in all_cafeterias if not c.closed)
+    return SELECTED_CLOSED_NOTE.format(closed=", ".join(closed), open=open_names)
+
+
+def _llm(
+    day: dt.date,
+    today: dt.date,
+    stale: bool,
+    shown: list[Cafeteria],
+    all_cafeterias: list[Cafeteria],
+) -> dict[str, Any]:
     return {
         "date": day.isoformat(),
         "today": today.isoformat(),
         "stale": stale,
-        "note": ALL_CLOSED_NOTE if all_closed else None,
-        "cafeterias": [c.model_dump(mode="json", by_alias=True) for c in cafeterias],
+        "note": closed_note(shown, all_cafeterias),
+        "cafeterias": [c.model_dump(mode="json", by_alias=True) for c in shown],
     }

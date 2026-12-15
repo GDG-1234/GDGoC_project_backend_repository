@@ -4,8 +4,13 @@ import httpx
 import pytest
 
 from app.programs.cafeteria import source
-from app.programs.cafeteria.schemas import GetMenuInput
-from app.programs.cafeteria.service import ALL_CLOSED_NOTE, get_menu, match_cafeterias
+from app.programs.cafeteria.schemas import Cafeteria, GetMenuInput, MealMenu
+from app.programs.cafeteria.service import (
+    ALL_CLOSED_NOTE,
+    closed_note,
+    get_menu,
+    match_cafeterias,
+)
 from app.programs.schemas import ToolError, ToolNeedClarification, ToolOk
 from tests.programs.cafeteria.conftest import Clock, FakeCoop
 
@@ -53,6 +58,38 @@ async def test_get_menu_other_date(coop: FakeCoop) -> None:
     assert result.llm["today"] == "2026-11-19"
     assert all(c["closed"] for c in result.llm["cafeterias"])
     assert result.llm["note"] == ALL_CLOSED_NOTE
+
+
+async def test_get_menu_one_cafeteria_on_all_closed_day(coop: FakeCoop) -> None:
+    result = await get_menu(GetMenuInput(date=dt.date(2026, 11, 22), cafeteria="2층"), today=TODAY)
+
+    assert isinstance(result, ToolOk)
+    assert result.llm["note"] == ALL_CLOSED_NOTE
+
+
+def _cafeteria(name: str, closed: bool) -> Cafeteria:
+    meals = [] if closed else [MealMenu(meal="중식", corner=None, menu="제육볶음")]
+    return Cafeteria(name=name, closed=closed, meals=meals)
+
+
+def test_closed_note_when_only_selected_cafeteria_is_closed() -> None:
+    # 실제 사례 (2026-12-15): 2층만 휴무인데 "2층"을 물으면 "모든 식당 휴무"라고 나왔다
+    third = _cafeteria("상록원3층식당", closed=False)
+    second = _cafeteria("상록원2층식당", closed=True)
+    first = _cafeteria("상록원1층식당(솥앤누들)", closed=False)
+
+    note = closed_note([second], [third, second, first])
+
+    assert note is not None and note != ALL_CLOSED_NOTE
+    assert "선택한 식당(상록원2층식당)" in note
+    assert "상록원3층식당, 상록원1층식당(솥앤누들)" in note
+
+
+def test_closed_note_none_when_shown_cafeterias_are_open() -> None:
+    third = _cafeteria("상록원3층식당", closed=False)
+    second = _cafeteria("상록원2층식당", closed=True)
+
+    assert closed_note([third], [third, second]) is None
 
 
 async def test_get_menu_ambiguous(coop: FakeCoop) -> None:
