@@ -1,0 +1,217 @@
+"""백엔드 안에서 LLM에 우리 tool(프로그램)을 쥐여 주고 답변을 만드는 에이전트 반복부.
+
+흐름: 대화 + tool 목록을 LLM에 보낸다 → LLM이 tool 사용을 요청하면 백엔드 안에서 바로 실행하고
+결과를 돌려준다 → LLM이 tool 없이 답할 때까지 반복한다 → 답변과 화면 카드용 result_id를 돌려준다.
+
+어떤 LLM을 쓸지는 아직 정하지 않았다. `LlmClient`를 구현한 어댑터(Claude, Gemini 등)를 하나 만들어
+`AgentAiClient`에 넘기면 된다. 이 파일은 특정 회사의 SDK를 쓰지 않는다.
+"""
+
+import datetime as dt
+import json
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from app.chat.ai_client import AiReply, ChatTurn
+from app.chat.schemas import MessageRole
+from app.common.exceptions import NotFoundException
+from app.programs import service as programs_service
+from app.programs.registry import ToolRegistry
+from app.programs.result_store import ResultStore
+from app.programs.schemas import (
+    InvokeErrorResponse,
+    InvokeNeedClarificationResponse,
+    InvokeOkResponse,
+)
+
+logger = logging.getLogger(__name__)
+
+KST = dt.timezone(dt.timedelta(hours=9), "KST")
+DEFAULT_MAX_STEPS = 5  # LLM이 tool을 쓰는 왕복 최대 횟수 (무한 반복·비용 방지)
+FALLBACK_REPLY = "죄송해요, 지금은 답변을 만들지 못했어요. 잠시 후 다시 물어봐 주세요."
+
+SYSTEM_PROMPT = """\
+너는 동국대학교 서울캠퍼스 학생을 돕는 챗봇이다.
+
+- 학식 메뉴, 학교 공지, 캠퍼스 길안내처럼 학교 정보가 필요한 질문은 제공된 tool로 확인하고 답한다.
+- tool 결과에 없는 사실(메뉴, 날짜, 장소, 시간 등)은 지어내지 않는다.
+- 확인할 수 없으면 확인할 수 없다고 말한다.
+- tool 결과의 status가 need_clarification이면 candidates를 보여 주며 사용자에게 되묻는다.
+- tool 결과의 status가 error면 지금 확인할 수 없다고 짧게 알린다.
+- 지도나 카드 같은 자세한 내용은 화면에 따로 표시되므로, 답변은 핵심만 한국어로 짧게 쓴다.
+- "오늘", "내일", "수요일" 같은 날짜 표현은 아래 오늘 날짜(한국 시간)를 기준으로
+  YYYY-MM-DD로 바꿔 tool에 넣는다.
+- "도서관"은 중앙도서관, "학식"은 상록원을 뜻하는 경우가 많다.
+"""
+
+
+# ---- LLM과 주고받는 형식 (특정 회사 SDK와 무관) ----
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """LLM에 알려 줄 tool 하나. input_schema는 JSON Schema다."""
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """LLM이 요청한 tool 사용 한 건."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class LlmStep:
+    """LLM 응답 한 번. tool_calls가 비어 있으면 text가 최종 답변이다.
+
+    provider_payload: 어댑터가 다음 요청에 그대로 되돌려 보내야 하는 원본 응답
+    (예: 생각 블록). 반복부는 내용을 보지 않고 대화 기록에 끼워 둘 뿐이다.
+    """
+
+    text: str
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    provider_payload: Any = None
+
+
+@dataclass(frozen=True)
+class HistoryTurn:
+    """이전 대화의 한 마디 (DB에 저장된 사용자·AI 메시지)."""
+
+    role: MessageRole
+    content: str
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    call_id: str
+    name: str
+    content: str  # LLM에 보여 줄 JSON 문자열
+    is_error: bool
+
+
+@dataclass(frozen=True)
+class ToolResults:
+    """한 번의 LlmStep에서 요청한 tool들의 결과 묶음."""
+
+    results: list[ToolResult]
+
+
+TranscriptItem = HistoryTurn | LlmStep | ToolResults
+
+
+class LlmClient(Protocol):
+    """LLM 어댑터가 지킬 약속. 대화 기록과 tool 목록을 받아 다음 응답 한 번을 돌려준다.
+
+    tools가 비어 있으면 tool 없이 답변만 해야 한다.
+    """
+
+    async def next_step(
+        self, system: str, transcript: list[TranscriptItem], tools: list[ToolSpec]
+    ) -> LlmStep: ...
+
+
+def build_system_prompt(today: dt.date) -> str:
+    # 날짜처럼 바뀌는 값은 맨 끝에 둔다 (앞부분이 같아야 LLM 쪽 캐시가 잘 맞는다)
+    return f"{SYSTEM_PROMPT}\n오늘 날짜(한국 시간): {today.isoformat()} ({_weekday(today)})"
+
+
+def _weekday(day: dt.date) -> str:
+    return "월화수목금토일"[day.weekday()] + "요일"
+
+
+def _today_kst() -> dt.date:
+    return dt.datetime.now(KST).date()
+
+
+def _dump(data: dict[str, Any]) -> str:
+    return json.dumps(data, ensure_ascii=False, default=str)
+
+
+class AgentAiClient:
+    """`AiClient` 구현. LLM과 우리 tool로 답변을 만든다."""
+
+    def __init__(
+        self,
+        llm: LlmClient,
+        registry: ToolRegistry,
+        store: ResultStore,
+        tool_timeout_seconds: float,
+        max_steps: int = DEFAULT_MAX_STEPS,
+        today: Callable[[], dt.date] = _today_kst,
+    ) -> None:
+        self._llm = llm
+        self._registry = registry
+        self._store = store
+        self._tool_timeout = tool_timeout_seconds
+        self._max_steps = max_steps
+        self._today = today
+
+    def tool_specs(self) -> list[ToolSpec]:
+        return [
+            ToolSpec(name=t.name, description=t.description, input_schema=t.input_schema())
+            for t in self._registry.all()
+        ]
+
+    async def respond(self, conversation_id: int, messages: list[ChatTurn]) -> AiReply:
+        system = build_system_prompt(self._today())
+        tools = self.tool_specs()
+        transcript: list[TranscriptItem] = [HistoryTurn(m.role, m.content) for m in messages]
+        result_ids: list[str] = []
+
+        for _ in range(self._max_steps):
+            step = await self._llm.next_step(system, transcript, tools)
+            if not step.tool_calls:
+                return AiReply(reply=step.text.strip() or FALLBACK_REPLY, result_ids=result_ids)
+            transcript.append(step)
+            # 같은 DB 세션을 쓰므로 tool은 한 번에 하나씩 실행한다
+            results = [await self._run(call, result_ids) for call in step.tool_calls]
+            transcript.append(ToolResults(results))
+
+        logger.warning(
+            "tool 왕복이 %s번을 넘어 답변만 요청합니다 (대화 %s)", self._max_steps, conversation_id
+        )
+        final = await self._llm.next_step(system, transcript, [])
+        return AiReply(reply=final.text.strip() or FALLBACK_REPLY, result_ids=result_ids)
+
+    async def _run(self, call: ToolCall, result_ids: list[str]) -> ToolResult:
+        try:
+            response = await programs_service.invoke_tool(
+                self._registry, self._store, call.name, call.arguments, self._tool_timeout
+            )
+        except NotFoundException:
+            body = {
+                "status": "error",
+                "code": "TOOL_NOT_FOUND",
+                "message": f"'{call.name}' tool이 없습니다.",
+            }
+            return ToolResult(call.id, call.name, _dump(body), is_error=True)
+
+        if isinstance(response, InvokeOkResponse):
+            if response.result_id is not None:
+                result_ids.append(response.result_id)
+            body = {"status": "ok", "result": response.llm}
+            return ToolResult(call.id, call.name, _dump(body), is_error=False)
+        if isinstance(response, InvokeNeedClarificationResponse):
+            body = {
+                "status": "need_clarification",
+                "field": response.field,
+                "message": response.message,
+                "candidates": [c.model_dump(by_alias=True) for c in response.candidates],
+            }
+            return ToolResult(call.id, call.name, _dump(body), is_error=False)
+        assert isinstance(response, InvokeErrorResponse)
+        body = {
+            "status": "error",
+            "code": response.error.code,
+            "message": response.error.message,
+            "details": response.error.details,
+        }
+        return ToolResult(call.id, call.name, _dump(body), is_error=True)
