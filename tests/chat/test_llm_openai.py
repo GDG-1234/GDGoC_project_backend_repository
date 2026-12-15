@@ -1,0 +1,212 @@
+"""OpenAI 호환 어댑터 테스트. 실제 게이트웨이 대신 httpx.MockTransport를 쓴다 (크레딧 없음)."""
+
+import json
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import BaseModel
+
+from app.chat.agent import (
+    AgentAiClient,
+    HistoryTurn,
+    LlmStep,
+    ToolCall,
+    ToolResult,
+    ToolResults,
+    ToolSpec,
+)
+from app.chat.ai_client import ChatTurn
+from app.chat.llm_openai import OpenAiCompatibleLlm, inline_refs, parse_step, to_openai_tools
+from app.programs.notice.schemas import DetailInput
+from app.programs.registry import ToolRegistry
+from app.programs.result_store import MemoryResultStore
+from app.programs.schemas import ToolOk
+
+pytestmark = pytest.mark.anyio
+
+MENU_TOOL = ToolSpec(
+    name="demo_menu",
+    description="학식 메뉴",
+    input_schema={"type": "object", "properties": {"date": {"type": "string"}}},
+)
+
+
+def completion(message: dict[str, Any]) -> dict[str, Any]:
+    return {"id": "x", "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]}
+
+
+def text_reply(text: str) -> dict[str, Any]:
+    return completion({"role": "assistant", "content": text})
+
+
+def tool_reply(call_id: str, name: str, arguments: str) -> dict[str, Any]:
+    call = {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+    return completion({"role": "assistant", "content": None, "tool_calls": [call]})
+
+
+class Gateway:
+    """받은 요청을 기록하고 정해 둔 응답을 차례로 돌려주는 가짜 게이트웨이."""
+
+    def __init__(self, replies: list[dict[str, Any]], status: int = 200) -> None:
+        self.replies = list(replies)
+        self.status = status
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return httpx.Response(self.status, json=self.replies.pop(0) if self.replies else {})
+
+    def body(self, index: int) -> dict[str, Any]:
+        return json.loads(self.requests[index].content)
+
+
+def make_llm(gateway: Gateway) -> OpenAiCompatibleLlm:
+    return OpenAiCompatibleLlm(
+        "https://gw.test/v1/", "secret-key", "test-model", 5, transport=httpx.MockTransport(gateway)
+    )
+
+
+async def test_request_format() -> None:
+    gateway = Gateway([text_reply("안녕하세요")])
+    transcript = [
+        HistoryTurn("user", "안녕"),
+        HistoryTurn("assistant", "네"),
+        HistoryTurn("user", "?"),
+    ]
+
+    step = await make_llm(gateway).next_step("시스템", transcript, [MENU_TOOL])
+
+    request = gateway.requests[0]
+    assert str(request.url) == "https://gw.test/v1/chat/completions/"
+    assert request.headers["authorization"] == "Bearer secret-key"
+    body = gateway.body(0)
+    assert body["model"] == "test-model"
+    assert body["messages"] == [
+        {"role": "system", "content": "시스템"},
+        {"role": "user", "content": "안녕"},
+        {"role": "assistant", "content": "네"},
+        {"role": "user", "content": "?"},
+    ]
+    assert body["tool_choice"] == "auto"
+    assert body["tools"][0] == {
+        "type": "function",
+        "function": {
+            "name": "demo_menu",
+            "description": "학식 메뉴",
+            "parameters": {"type": "object", "properties": {"date": {"type": "string"}}},
+        },
+    }
+    assert step == LlmStep(
+        text="안녕하세요",
+        tool_calls=[],
+        provider_payload={"role": "assistant", "content": "안녕하세요"},
+    )
+
+
+async def test_custom_chat_path() -> None:
+    gateway = Gateway([text_reply("ok")])
+    llm = OpenAiCompatibleLlm(
+        "https://api.test/v1",
+        "k",
+        "m",
+        5,
+        chat_path="chat/completions",
+        transport=httpx.MockTransport(gateway),
+    )
+
+    await llm.next_step("s", [HistoryTurn("user", "q")], [])
+
+    assert str(gateway.requests[0].url) == "https://api.test/v1/chat/completions"
+    assert gateway.body(0)["max_tokens"] == 8192
+
+
+async def test_no_tools_field_when_tools_empty() -> None:
+    gateway = Gateway([text_reply("끝")])
+
+    await make_llm(gateway).next_step("s", [HistoryTurn("user", "q")], [])
+
+    assert "tools" not in gateway.body(0) and "tool_choice" not in gateway.body(0)
+
+
+async def test_tool_call_round_trip_messages() -> None:
+    first = tool_reply("call_1", "demo_menu", '{"date": "2026-12-16"}')
+    step = parse_step(first)
+    assert step.tool_calls == [ToolCall("call_1", "demo_menu", {"date": "2026-12-16"})]
+
+    gateway = Gateway([text_reply("제육볶음")])
+    transcript = [
+        HistoryTurn("user", "내일 학식"),
+        step,
+        ToolResults([ToolResult("call_1", "demo_menu", '{"status": "ok"}', is_error=False)]),
+    ]
+    await make_llm(gateway).next_step("s", transcript, [MENU_TOOL])
+
+    messages = gateway.body(0)["messages"]
+    assert messages[2] == first["choices"][0]["message"]  # assistant 메시지를 그대로 되돌림
+    assert messages[3] == {"role": "tool", "tool_call_id": "call_1", "content": '{"status": "ok"}'}
+
+
+@pytest.mark.parametrize("arguments", ['{"date": ', "[1, 2]"])
+def test_broken_arguments_are_marked(arguments: str) -> None:
+    step = parse_step(tool_reply("c", "demo_menu", arguments))
+
+    assert step.tool_calls[0].parse_error is not None
+    assert step.tool_calls[0].arguments == {}
+
+
+def test_unexpected_response_raises() -> None:
+    with pytest.raises(ValueError):
+        parse_step({"error": "nope"})
+
+
+async def test_http_error_raises() -> None:
+    with pytest.raises(httpx.HTTPStatusError):
+        await make_llm(Gateway([{}], status=401)).next_step("s", [HistoryTurn("user", "q")], [])
+
+
+def test_inline_refs_for_real_tool_schema() -> None:
+    schema = inline_refs(DetailInput.model_json_schema())
+
+    assert "$defs" not in json.dumps(schema) and "$ref" not in json.dumps(schema)
+    board = schema["properties"]["board"]
+    assert "general" in board["enum"]
+    assert board["description"] == "notice_search 결과의 board"
+
+
+def test_openai_tools_from_registry_have_no_refs() -> None:
+    from app.programs.registry import default_registry, load_programs
+
+    load_programs()
+    specs = [ToolSpec(t.name, t.description, t.input_schema()) for t in default_registry.all()]
+
+    assert "$ref" not in json.dumps(to_openai_tools(specs))
+
+
+class MenuInput(BaseModel):
+    date: str
+
+
+async def get_menu(args: MenuInput) -> ToolOk:
+    return ToolOk(llm={"menu": "제육볶음"}, ui={"card": "menu"})
+
+
+async def test_agent_with_adapter_end_to_end() -> None:
+    registry = ToolRegistry()
+    registry.register("demo_menu", "학식 메뉴", get_menu)
+    store = MemoryResultStore(ttl_seconds=60, max_items=10)
+    gateway = Gateway(
+        [
+            tool_reply("call_1", "demo_menu", '{"date": "2026-12-16"}'),
+            text_reply("내일은 제육볶음이에요."),
+        ]
+    )
+    agent = AgentAiClient(make_llm(gateway), registry, store, tool_timeout_seconds=5)
+
+    reply = await agent.respond(1, [ChatTurn("user", "내일 학식 뭐야?")])
+
+    assert reply.reply == "내일은 제육볶음이에요."
+    assert len(reply.result_ids) == 1
+    tool_message = gateway.body(1)["messages"][-1]
+    assert tool_message["role"] == "tool" and tool_message["tool_call_id"] == "call_1"
+    assert json.loads(tool_message["content"]) == {"status": "ok", "result": {"menu": "제육볶음"}}

@@ -66,6 +66,8 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
+    # 어댑터가 LLM의 입력(JSON)을 읽지 못했을 때 그 이유. 있으면 tool을 실행하지 않는다.
+    parse_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -182,6 +184,13 @@ class AgentAiClient:
         return AiReply(reply=final.text.strip() or FALLBACK_REPLY, result_ids=result_ids)
 
     async def _run(self, call: ToolCall, result_ids: list[str]) -> ToolResult:
+        if call.parse_error is not None:
+            body = {
+                "status": "error",
+                "code": "INVALID_ARGUMENTS",
+                "message": f"tool 입력을 JSON으로 읽지 못했습니다: {call.parse_error}",
+            }
+            return ToolResult(call.id, call.name, _dump(body), is_error=True)
         try:
             response = await programs_service.invoke_tool(
                 self._registry, self._store, call.name, call.arguments, self._tool_timeout

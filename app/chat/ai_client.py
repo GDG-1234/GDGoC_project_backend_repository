@@ -14,6 +14,9 @@ from pydantic import Field
 from app.chat.schemas import MessageRole
 from app.common.schemas import CamelModel
 from app.core.config import Settings, get_settings
+from app.programs.dependencies import get_registry, get_result_store
+from app.programs.registry import ToolRegistry
+from app.programs.result_store import ResultStore
 
 
 @dataclass(frozen=True)
@@ -75,9 +78,32 @@ class HttpAiClient:
         return AiReply(reply=body.reply, result_ids=body.result_ids)
 
 
-def get_ai_client(settings: Annotated[Settings, Depends(get_settings)]) -> AiClient:
+def get_ai_client(
+    settings: Annotated[Settings, Depends(get_settings)],
+    store: Annotated[ResultStore, Depends(get_result_store)],
+    registry: Annotated[ToolRegistry, Depends(get_registry)],
+) -> AiClient:
+    """어떤 AI로 답할지 고른다.
+
+    1. `AI_SERVICE_URL`이 있으면 별도 AI 서비스 (`HttpAiClient`)
+    2. `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY`가 모두 있으면 백엔드 안 에이전트 (`AgentAiClient`)
+    3. 둘 다 없으면 임시 답변 (`FakeAiClient`)
+    """
     if settings.ai_service_url.strip():
         return HttpAiClient(
             settings.ai_service_url.strip(), settings.ai_service_key, settings.ai_timeout_seconds
         )
+    if settings.llm_enabled:
+        # agent.py가 이 모듈(ChatTurn, AiReply)을 import하므로 여기서 늦게 불러온다
+        from app.chat.agent import AgentAiClient
+        from app.chat.llm_openai import OpenAiCompatibleLlm
+
+        llm = OpenAiCompatibleLlm(
+            settings.llm_base_url.strip(),
+            settings.llm_api_key.strip(),
+            settings.llm_model.strip(),
+            settings.ai_timeout_seconds,
+            chat_path=settings.llm_chat_path,
+        )
+        return AgentAiClient(llm, registry, store, settings.tool_timeout_seconds)
     return FakeAiClient()
