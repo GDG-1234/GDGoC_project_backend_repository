@@ -35,6 +35,16 @@ class Settings(BaseSettings):
     ai_service_key: str = ""  # 백엔드 → AI 서비스 호출에 붙이는 X-Service-Key
     ai_timeout_seconds: float = 30
 
+    # 백엔드 안 에이전트가 부를 LLM (OpenAI 호환 API). 셋 다 있어야 켜진다.
+    llm_base_url: str = ""  # 예: https://factchat-cloud.mindlogic.ai/v1/gateway
+    llm_model: str = ""
+    llm_api_key: str = ""
+    llm_chat_path: str = "/chat/completions/"  # POST {llm_base_url}{llm_chat_path}
+
+    @property
+    def llm_enabled(self) -> bool:
+        return all(v.strip() for v in (self.llm_base_url, self.llm_model, self.llm_api_key))
+
     @field_validator("admin_emails", "allowed_email_domains", "cors_origins", mode="before")
     @classmethod
     def split_comma(cls, value: object) -> object:

@@ -194,6 +194,21 @@ async def test_tool_errors_go_back_to_llm(
     assert json.loads(result.content)["code"] == code
 
 
+async def test_unreadable_arguments_are_not_executed(
+    registry: ToolRegistry, store: MemoryResultStore
+) -> None:
+    # 깨진 JSON을 빈 입력으로 실행하면 "오늘 전체 메뉴"처럼 엉뚱한 결과가 나가므로 실행하지 않는다
+    call = ToolCall("c1", "demo_no_ui", {}, parse_error="Expecting value")
+    llm = ScriptedLlm([LlmStep(text="", tool_calls=[call]), LlmStep(text="다시 시도할게요.")])
+
+    reply = await make_agent(llm, registry, store).respond(1, [ChatTurn("user", "?")])
+
+    assert reply.result_ids == []
+    result = tool_results(llm, 1).results[0]
+    assert result.is_error is True
+    assert json.loads(result.content)["code"] == "INVALID_ARGUMENTS"
+
+
 async def test_multiple_calls_in_one_step(registry: ToolRegistry, store: MemoryResultStore) -> None:
     calls = [
         ToolCall("c1", "demo_menu", {"date": "2026-12-16"}),

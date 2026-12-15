@@ -3,8 +3,11 @@ import json
 import httpx
 import pytest
 
+from app.chat.agent import AgentAiClient
 from app.chat.ai_client import ChatTurn, FakeAiClient, HttpAiClient, get_ai_client
 from app.core.config import Settings
+from app.programs.registry import ToolRegistry
+from app.programs.result_store import MemoryResultStore
 
 pytestmark = pytest.mark.anyio
 
@@ -54,11 +57,31 @@ async def test_http_client_raises_on_error(response: httpx.Response) -> None:
         await client_with(transport).respond(1, TURNS)
 
 
-def test_fake_client_when_url_is_empty() -> None:
-    assert isinstance(get_ai_client(Settings(ai_service_url="")), FakeAiClient)
+def pick(**values: str) -> object:
+    # _env_file=None: 개발자의 backend/.env(실제 키)를 읽지 않게 한다
+    settings = Settings(_env_file=None, **values)  # type: ignore[call-arg]
+    return get_ai_client(settings, MemoryResultStore(ttl_seconds=60, max_items=10), ToolRegistry())
+
+
+def test_fake_client_when_nothing_is_set() -> None:
+    assert isinstance(pick(), FakeAiClient)
 
 
 def test_http_client_when_url_is_set() -> None:
-    client = get_ai_client(Settings(ai_service_url="https://agent.test", ai_service_key="k"))
+    assert isinstance(pick(ai_service_url="https://agent.test", ai_service_key="k"), HttpAiClient)
 
-    assert isinstance(client, HttpAiClient)
+
+def test_agent_client_when_llm_is_set() -> None:
+    llm = {"llm_base_url": "https://gw.test/v1", "llm_model": "m", "llm_api_key": "k"}
+
+    assert isinstance(pick(**llm), AgentAiClient)
+    # 별도 AI 서비스 주소가 있으면 그쪽이 먼저다
+    assert isinstance(pick(ai_service_url="https://agent.test", **llm), HttpAiClient)
+
+
+@pytest.mark.parametrize("missing", ["llm_base_url", "llm_model", "llm_api_key"])
+def test_fake_client_when_llm_setting_is_missing(missing: str) -> None:
+    llm = {"llm_base_url": "https://gw.test/v1", "llm_model": "m", "llm_api_key": "k"}
+    llm[missing] = " "
+
+    assert isinstance(pick(**llm), FakeAiClient)
